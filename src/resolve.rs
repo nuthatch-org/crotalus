@@ -152,8 +152,17 @@ pub struct Resolver<'a> {
     pkgs: BTreeMap<String, ResolvedPackage>,
 }
 
-/// Resolves the project in `dir`. `lock` pins refs that cannot be resolved offline.
+/// Resolves the project in `dir` and enforces the proved-dependency invariant. `lock` pins refs
+/// that cannot be resolved offline.
 pub fn resolve(dir: &Path, manifest: &Manifest, lock: Option<&Lock>) -> Result<Resolved> {
+    let resolved = resolve_graph(dir, manifest, lock)?;
+    check_invariant(&resolved)?;
+    Ok(resolved)
+}
+
+/// Resolves the project in `dir` without enforcing the proved-dependency invariant, so that
+/// `shed check` can report every violation along with its other findings.
+pub fn resolve_graph(dir: &Path, manifest: &Manifest, lock: Option<&Lock>) -> Result<Resolved> {
     manifest.validate()?;
     let mut r = Resolver {
         dir,
@@ -184,12 +193,10 @@ pub fn resolve(dir: &Path, manifest: &Manifest, lock: Option<&Lock>) -> Result<R
             deps: direct,
         },
     );
-    let resolved = Resolved {
+    Ok(Resolved {
         root: name,
         packages: r.pkgs,
-    };
-    check_invariant(&resolved)?;
-    Ok(resolved)
+    })
 }
 
 impl Resolver<'_> {
@@ -376,12 +383,40 @@ impl Resolver<'_> {
     }
 }
 
-/// A proved crate cannot depend, directly or transitively, on an unproved one.
-pub fn check_invariant(r: &Resolved) -> Result<()> {
+/// A proved crate depending on an unproved one, and how the root reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub from: String,
+    pub to: String,
+    /// From the root to `to`, through `from`.
+    pub chain: Vec<String>,
+    from_is_root: bool,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (from, to) = (&self.from, &self.to);
+        write!(
+            f,
+            "proved crate `{from}` cannot depend on unproved crate `{to}` (dependency chain: {}). \
+             Either make `{to}` proved, or set `proved = false` on `{from}`{}",
+            self.chain.join(" -> "),
+            if self.from_is_root {
+                " in [package]"
+            } else {
+                " (and everything above it)"
+            }
+        )
+    }
+}
+
+/// Every place where a proved crate depends on an unproved one, in breadth-first order from the
+/// root, each with the shortest chain that reaches it.
+pub fn invariant_violations(r: &Resolved) -> Result<Vec<Violation>> {
     let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
     let mut queue = VecDeque::from([r.root.as_str()]);
     let mut seen = BTreeSet::from([r.root.as_str()]);
-    let mut bad: Option<(&str, &str)> = None;
+    let mut bad: Vec<(&str, &str)> = Vec::new();
     while let Some(n) = queue.pop_front() {
         let p = &r.packages[n];
         for d in &p.deps {
@@ -389,8 +424,8 @@ pub fn check_invariant(r: &Resolved) -> Result<()> {
                 .packages
                 .get(d)
                 .with_context(|| format!("`{n}` depends on `{d}`, which was not resolved"))?;
-            if p.proved && !dp.proved && bad.is_none() {
-                bad = Some((n, d));
+            if p.proved && !dp.proved {
+                bad.push((n, d));
             }
             if seen.insert(d.as_str()) {
                 parent.insert(d.as_str(), n);
@@ -398,20 +433,95 @@ pub fn check_invariant(r: &Resolved) -> Result<()> {
             }
         }
     }
-    let Some((from, to)) = bad else { return Ok(()) };
-    let mut chain = vec![to, from];
-    while let Some(p) = parent.get(chain.last().copied().unwrap()) {
-        chain.push(p);
+    Ok(bad
+        .into_iter()
+        .map(|(from, to)| {
+            let mut chain = vec![to, from];
+            while let Some(p) = chain.last().and_then(|last| parent.get(last)) {
+                chain.push(p);
+            }
+            chain.reverse();
+            Violation {
+                from: from.to_string(),
+                to: to.to_string(),
+                chain: chain.into_iter().map(str::to_string).collect(),
+                from_is_root: from == r.root,
+            }
+        })
+        .collect())
+}
+
+/// A proved crate cannot depend, directly or transitively, on an unproved one.
+pub fn check_invariant(r: &Resolved) -> Result<()> {
+    match invariant_violations(r)?.into_iter().next() {
+        Some(v) => bail!("{v}"),
+        None => Ok(()),
     }
-    chain.reverse();
-    bail!(
-        "proved crate `{from}` cannot depend on unproved crate `{to}` (dependency chain: {}). \
-         Either make `{to}` proved, or set `proved = false` on `{from}`{}",
-        chain.join(" -> "),
-        if from == r.root {
-            " in [package]"
-        } else {
-            " (and everything above it)"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(root: &str, pkgs: &[(&str, bool, &[&str])]) -> Resolved {
+        let packages = pkgs
+            .iter()
+            .map(|(name, proved, deps)| {
+                let p = ResolvedPackage {
+                    name: name.to_string(),
+                    version: "0.1.0".into(),
+                    source: if *name == root {
+                        Source::Root
+                    } else {
+                        Source::Path {
+                            rel: format!("../{name}"),
+                        }
+                    },
+                    checksum: None,
+                    proved: *proved,
+                    deps: deps.iter().map(|d| d.to_string()).collect(),
+                };
+                (name.to_string(), p)
+            })
+            .collect();
+        Resolved {
+            root: root.into(),
+            packages,
         }
-    )
+    }
+
+    #[test]
+    fn invariant_reports_every_violation_with_its_chain() {
+        let r = graph(
+            "app",
+            &[
+                ("app", true, &["mid", "loose"]),
+                ("mid", true, &["deep"]),
+                ("deep", true, &["leaf"]),
+                ("leaf", false, &[]),
+                ("loose", false, &["leaf"]),
+            ],
+        );
+        let v = invariant_violations(&r).unwrap();
+        let chains: Vec<String> = v.iter().map(|v| v.chain.join(" -> ")).collect();
+        assert_eq!(chains, ["app -> loose", "app -> mid -> deep -> leaf"]);
+        assert!(v[0].to_string().contains("in [package]"));
+        assert!(v[1].to_string().contains("(and everything above it)"));
+        let err = check_invariant(&r).unwrap_err().to_string();
+        assert!(err.contains("proved crate `app` cannot depend on unproved crate `loose`"));
+    }
+
+    #[test]
+    fn unproved_crates_may_depend_on_anything() {
+        let r = graph(
+            "app",
+            &[
+                ("app", false, &["mid"]),
+                ("mid", false, &["leaf"]),
+                ("leaf", true, &[]),
+            ],
+        );
+        assert!(invariant_violations(&r).unwrap().is_empty());
+        check_invariant(&r).unwrap();
+    }
 }

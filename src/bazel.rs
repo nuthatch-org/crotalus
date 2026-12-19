@@ -9,10 +9,13 @@ use crate::resolve::{Resolved, Source};
 pub const BAZEL_VERSION: &str = "9.3.1";
 
 pub fn bazelrc(rattle_path: &str) -> String {
-    format!(
-        "# This takes your options for Rattle's folder.\ntry-import %workspace%/{}/user.bazelrc\n",
-        rattle_path.trim_end_matches('/')
-    )
+    let path = rattle_path.trim_end_matches('/');
+    let path = if Path::new(path).is_absolute() {
+        path.to_string()
+    } else {
+        format!("%workspace%/{path}")
+    };
+    format!("# This takes your options for Rattle's folder.\ntry-import {path}/user.bazelrc\n")
 }
 
 pub fn gitignore() -> &'static str {
@@ -183,4 +186,15 @@ pub fn dev_args(manifest: &Manifest, only: Option<&str>) -> Vec<String> {
         a.extend(["--".to_string(), "--only".to_string(), o.to_string()]);
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bazelrc_imports_relative_and_absolute_rattle_paths() {
+        assert!(bazelrc("../rattle/").ends_with("try-import %workspace%/../rattle/user.bazelrc\n"));
+        assert!(bazelrc("/opt/rattle").ends_with("try-import /opt/rattle/user.bazelrc\n"));
+    }
 }

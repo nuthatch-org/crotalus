@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::Command as Process;
 
 use crate::bazel;
+use crate::doctor;
+use crate::hygiene;
 use crate::lockfile::{self, LOCKFILE, Lock};
 use crate::manifest::{
     DepDetail, Dependency, MANIFEST, Manifest, Package, RattleRef, valid_identifier,
@@ -178,8 +180,14 @@ pub fn build(dir: &Path, a: &BuildArgs) -> Result<i32> {
     }
     let manifest = Manifest::load(dir)?;
     let resolved = resolve_project(dir, &manifest)?;
-    let env = std::env::var("RATTLE_BIN").ok();
-    let rattle = unproved::locate_rattle(a.rattle_bin.as_deref(), env.as_deref(), &manifest, dir)?;
+    let rattle_bin = std::env::var("RATTLE_BIN").ok();
+    let rattle_home = std::env::var("RATTLE_HOME").ok();
+    let hints = unproved::Hints {
+        explicit: a.rattle_bin.as_deref(),
+        rattle_bin: rattle_bin.as_deref(),
+        rattle_home: rattle_home.as_deref(),
+    };
+    let rattle = unproved::locate_rattle(hints, &manifest, dir)?;
     let opts = unproved::Options {
         incremental: a.incremental,
         watch: a.watch,
@@ -192,7 +200,7 @@ pub fn build(dir: &Path, a: &BuildArgs) -> Result<i32> {
     }
     if !program.exists() {
         bail!(
-            "the Rattle compiler {} does not exist; build it with ./bootstrap.sh or pass --rattle-bin",
+            "the Rattle compiler {} does not exist; build it with ./bootstrap.sh or pass --rattle-bin (`shed doctor` shows where shed looks)",
             program.display()
         );
     }
@@ -213,6 +221,20 @@ pub fn build(dir: &Path, a: &BuildArgs) -> Result<i32> {
 }
 
 pub fn check(dir: &Path) -> Result<i32> {
+    let problems = check_problems(dir);
+    if problems.is_empty() {
+        println!("ok");
+        return Ok(0);
+    }
+    for p in &problems {
+        eprintln!("error: {p}");
+    }
+    eprintln!("{} problem(s) found", problems.len());
+    Ok(1)
+}
+
+/// Everything `shed check` finds wrong with the project in `dir`, without the network.
+fn check_problems(dir: &Path) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let manifest = match Manifest::load(dir) {
         Ok(m) => Some(m),
@@ -231,40 +253,70 @@ pub fn check(dir: &Path) -> Result<i32> {
             problems.push(format!("layout: directory {d}/ is missing"));
         }
     }
-    if let Some(m) = &manifest {
-        problems.extend(m.problems().into_iter().map(|p| format!("manifest: {p}")));
-        if m.package.rattle.is_none() {
-            problems.push("manifest: [package].rattle is not set".into());
+    let Some(m) = manifest else {
+        return problems;
+    };
+    let manifest_problems = m.problems();
+    problems.extend(manifest_problems.iter().map(|p| format!("manifest: {p}")));
+    if m.package.rattle.is_none() {
+        problems.push("manifest: [package].rattle is not set".into());
+    }
+    let resolved = if manifest_problems.is_empty() {
+        check_graph(dir, &m, &mut problems)
+    } else {
+        None
+    };
+    // Proof hygiene: every proved package on disk, or just the root if the graph is unknown.
+    let findings = match &resolved {
+        Some(r) => hygiene::check_graph(dir, r),
+        None if m.package.proved => hygiene::check_package(dir, Path::new("")),
+        None => Ok(Vec::new()),
+    };
+    match findings {
+        Ok(f) => problems.extend(f.iter().map(ToString::to_string)),
+        Err(e) => problems.push(format!("proof hygiene: {e:#}")),
+    }
+    problems
+}
+
+/// Resolves the graph, checks the invariant and the lockfile, and returns the graph if it resolved.
+fn check_graph(dir: &Path, m: &Manifest, problems: &mut Vec<String>) -> Option<Resolved> {
+    let sync = format!(
+        "{LOCKFILE} is out of date or was edited by hand; run `shed sync` to regenerate it"
+    );
+    let lock = match Lock::load(dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            problems.push(format!("lockfile: {e:#}; run `shed sync` to regenerate it"));
+            None
         }
-        if m.problems().is_empty() {
-            match Lock::load(dir) {
-                Err(e) => problems.push(format!("lockfile: {e:#}")),
-                Ok(lock) => match resolve::resolve(dir, m, lock.as_ref()) {
-                    Err(e) => problems.push(format!("dependencies: {e:#}")),
-                    Ok(resolved) => match &lock {
-                        None => problems
-                            .push(format!("lockfile: {LOCKFILE} is missing; run `shed sync`")),
-                        Some(_) => {
-                            let on_disk =
-                                std::fs::read_to_string(dir.join(LOCKFILE)).unwrap_or_default();
-                            if on_disk != lockfile::render(&resolved) {
-                                problems.push(format!(
-                                    "lockfile: {LOCKFILE} is out of date; run `shed sync`"
-                                ));
-                            }
-                        }
-                    },
-                },
+    };
+    let resolved = match resolve::resolve_graph(dir, m, lock.as_ref()) {
+        Ok(r) => r,
+        Err(e) => {
+            problems.push(format!("dependencies: {e:#}"));
+            return None;
+        }
+    };
+    match resolve::invariant_violations(&resolved) {
+        Ok(v) => problems.extend(v.iter().map(|v| format!("invariant: {v}"))),
+        Err(e) => problems.push(format!("invariant: {e:#}")),
+    }
+    match &lock {
+        None if dir.join(LOCKFILE).exists() => {}
+        None => problems.push(format!("lockfile: {LOCKFILE} is missing; run `shed sync`")),
+        Some(lock) => {
+            let issues = lock.problems(&resolved);
+            let on_disk = std::fs::read_to_string(dir.join(LOCKFILE)).unwrap_or_default();
+            problems.extend(issues.iter().map(|i| format!("lockfile: {i}")));
+            if !issues.is_empty() || on_disk != lockfile::render(&resolved) {
+                problems.push(format!("lockfile: {sync}"));
             }
         }
     }
-    if problems.is_empty() {
-        println!("ok");
-        return Ok(0);
-    }
-    for p in &problems {
-        eprintln!("error: {p}");
-    }
-    eprintln!("{} problem(s) found", problems.len());
-    Ok(1)
+    Some(resolved)
+}
+
+pub fn doctor(dir: &Path) -> Result<i32> {
+    Ok(doctor::run(dir, &doctor::Environment::from_env()))
 }

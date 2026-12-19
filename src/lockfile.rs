@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::resolve::{Resolved, Source};
+use crate::resolve::{Resolved, ResolvedPackage, Source};
 
 pub const LOCKFILE: &str = "Rattle.lock";
 pub const LOCK_VERSION: u32 = 1;
@@ -16,7 +17,7 @@ pub struct Lock {
     pub packages: Vec<LockPackage>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct LockPackage {
     pub name: String,
     pub version: String,
@@ -97,4 +98,257 @@ pub fn render(resolved: &Resolved) -> String {
 
 pub fn write(dir: &Path, resolved: &Resolved) -> Result<()> {
     std::fs::write(dir.join(LOCKFILE), render(resolved)).context("cannot write Rattle.lock")
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl LockPackage {
+    /// The entry `shed sync` writes for a resolved package.
+    pub fn from_resolved(p: &ResolvedPackage) -> LockPackage {
+        let (commit, reference) = match &p.source {
+            Source::Git {
+                commit, reference, ..
+            } => (Some(commit.clone()), Some(reference.clone())),
+            Source::Registry { rev, .. } => (Some(rev.clone()), None),
+            Source::Root | Source::Path { .. } => (None, None),
+        };
+        LockPackage {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            source: p.source.lock_string(),
+            commit,
+            reference,
+            checksum: p.checksum.clone(),
+            proved: p.proved,
+            dependencies: p.deps.clone(),
+        }
+    }
+
+    /// Problems with the entry on its own: malformed commits and checksums.
+    fn format_problems(&self) -> Vec<String> {
+        let name = &self.name;
+        let mut out = Vec::new();
+        let source = self.source.as_deref().unwrap_or_default();
+        let pinned = source.starts_with("git+") || source.starts_with("registry+");
+        match &self.commit {
+            Some(c) if !is_hex(c, 40) => out.push(format!(
+                "`{name}` has commit `{c}`, which is not a 40-character hex revision"
+            )),
+            None if pinned => out.push(format!("`{name}` comes from `{source}` but has no commit")),
+            _ => {}
+        }
+        if let Some(rest) = source.strip_prefix("git+") {
+            match rest.rsplit_once('#') {
+                Some((_, c)) if is_hex(c, 40) => {
+                    if self.commit.as_deref().is_some_and(|commit| commit != c) {
+                        out.push(format!(
+                            "`{name}` has source commit `{c}` but commit `{}`",
+                            self.commit.as_deref().unwrap_or_default()
+                        ));
+                    }
+                }
+                _ => out.push(format!(
+                    "`{name}` has source `{source}`, which does not end in `#` and a 40-character hex revision"
+                )),
+            }
+        }
+        if let Some(c) = &self.checksum
+            && !is_hex(c, 64)
+        {
+            out.push(format!(
+                "`{name}` has checksum `{c}`, which is not a SHA-256 hex digest"
+            ));
+        }
+        out
+    }
+}
+
+impl Lock {
+    /// Every way this lockfile is malformed or disagrees with `resolved`, the graph that
+    /// `Rattle.toml` resolves to now. Empty when the lockfile is sound and current.
+    pub fn problems(&self, resolved: &Resolved) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut locked: BTreeMap<&str, &LockPackage> = BTreeMap::new();
+        for p in &self.packages {
+            if locked.insert(p.name.as_str(), p).is_some() {
+                out.push(format!("`{}` is listed more than once", p.name));
+            }
+            out.extend(p.format_problems());
+        }
+        for (name, p) in &resolved.packages {
+            let Some(old) = locked.get(name.as_str()) else {
+                out.push(format!(
+                    "`{name}` is in the dependency graph but missing from {LOCKFILE}"
+                ));
+                continue;
+            };
+            out.extend(differences(old, &LockPackage::from_resolved(p)));
+        }
+        for name in locked.keys() {
+            if !resolved.packages.contains_key(*name) {
+                out.push(format!(
+                    "`{name}` is in {LOCKFILE} but not in the dependency graph"
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// How a locked entry differs from the one `shed sync` would write now.
+fn differences(old: &LockPackage, new: &LockPackage) -> Vec<String> {
+    fn show(v: &Option<String>) -> &str {
+        v.as_deref().unwrap_or("(none)")
+    }
+    let name = &new.name;
+    let mut out = Vec::new();
+    if old.version != new.version {
+        out.push(format!(
+            "`{name}` is locked at version {}, but resolves to {}",
+            old.version, new.version
+        ));
+    }
+    if old.source != new.source {
+        out.push(format!(
+            "`{name}` is locked with source {}, but resolves to {}",
+            show(&old.source),
+            show(&new.source)
+        ));
+    }
+    if old.commit != new.commit || old.reference != new.reference {
+        out.push(format!(
+            "`{name}` is locked at commit {} ({}), but resolves to {} ({})",
+            show(&old.commit),
+            show(&old.reference),
+            show(&new.commit),
+            show(&new.reference)
+        ));
+    }
+    if old.checksum != new.checksum {
+        out.push(format!(
+            "`{name}` has checksum {}, but the resolved crate's checksum is {}",
+            show(&old.checksum),
+            show(&new.checksum)
+        ));
+    }
+    if old.proved != new.proved {
+        out.push(format!(
+            "`{name}` is locked as proved = {}, but it is proved = {}",
+            old.proved, new.proved
+        ));
+    }
+    if old.dependencies != new.dependencies {
+        out.push(format!(
+            "`{name}` is locked with dependencies [{}], but has [{}]",
+            old.dependencies.join(", "),
+            new.dependencies.join(", ")
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn resolved() -> Resolved {
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "app".to_string(),
+            ResolvedPackage {
+                name: "app".into(),
+                version: "0.1.0".into(),
+                source: Source::Root,
+                checksum: None,
+                proved: true,
+                deps: vec!["bar".into()],
+            },
+        );
+        packages.insert(
+            "bar".to_string(),
+            ResolvedPackage {
+                name: "bar".into(),
+                version: "0.0.0".into(),
+                source: Source::Git {
+                    url: "https://example.invalid/bar.git".into(),
+                    commit: COMMIT.into(),
+                    reference: format!("rev:{COMMIT}"),
+                },
+                checksum: Some("a".repeat(64)),
+                proved: true,
+                deps: vec![],
+            },
+        );
+        Resolved {
+            root: "app".into(),
+            packages,
+        }
+    }
+
+    fn problems_after(edit: impl Fn(&str) -> String) -> Vec<String> {
+        let r = resolved();
+        let lock = Lock::parse(&edit(&render(&r))).unwrap();
+        lock.problems(&r)
+    }
+
+    fn assert_flags(edit: impl Fn(&str) -> String, want: &str) {
+        let p = problems_after(edit);
+        assert!(p.iter().any(|p| p.contains(want)), "{want:?} in {p:?}");
+    }
+
+    #[test]
+    fn rendered_lock_round_trips_cleanly() {
+        assert_eq!(problems_after(str::to_string), Vec::<String>::new());
+    }
+
+    #[test]
+    fn tampering_is_reported_precisely() {
+        assert_flags(
+            |t| t.replace("version = \"0.0.0\"", "version = \"9.9.9\""),
+            "`bar` is locked at version 9.9.9, but resolves to 0.0.0",
+        );
+        assert_flags(
+            |t| t.replace(&"a".repeat(64), &"b".repeat(64)),
+            "`bar` has checksum",
+        );
+        assert_flags(
+            |t| t.replace(&"a".repeat(64), "abc"),
+            "not a SHA-256 hex digest",
+        );
+        assert_flags(
+            |t| t.replace(&format!("commit = \"{COMMIT}\""), "commit = \"xyz\""),
+            "not a 40-character hex revision",
+        );
+        assert_flags(
+            |t| t.replace(&format!("commit = \"{COMMIT}\"\n"), ""),
+            "has no commit",
+        );
+        assert_flags(
+            |t| t.replacen("proved = true", "proved = false", 1),
+            "is locked as proved = false",
+        );
+        assert_flags(
+            |t| t.replace("dependencies = [\"bar\"]", "dependencies = []"),
+            "`app` is locked with dependencies []",
+        );
+        assert_flags(
+            |t| format!("{t}\n[[package]]\nname = \"ghost\"\nversion = \"1.0.0\"\nproved = true\n"),
+            "`ghost` is in Rattle.lock but not in the dependency graph",
+        );
+        assert_flags(
+            |t| t[..t.find("\n[[package]]\nname = \"bar\"").unwrap()].to_string() + "\n",
+            "`bar` is in the dependency graph but missing",
+        );
+        assert_flags(
+            |t| {
+                let bar = &t[t.find("\n[[package]]\nname = \"bar\"").unwrap()..];
+                format!("{t}{bar}")
+            },
+            "`bar` is listed more than once",
+        );
+    }
 }

@@ -16,23 +16,63 @@ pub struct Options {
     pub output: Option<PathBuf>,
 }
 
-/// Finds the compiler: `--rattle-bin`, then `RATTLE_BIN`, then `[package].rattle` + `build/rattle`.
-pub fn locate_rattle(
-    explicit: Option<&Path>,
-    env: Option<&str>,
-    manifest: &Manifest,
+/// Where the path to the Rattle compiler came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Flag,
+    RattleBin,
+    RattleHome,
+    Manifest,
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Origin::Flag => "--rattle-bin",
+            Origin::RattleBin => "RATTLE_BIN",
+            Origin::RattleHome => "RATTLE_HOME",
+            Origin::Manifest => "[package].rattle",
+        })
+    }
+}
+
+/// The settings that say where the compiler is, strongest first.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hints<'a> {
+    /// `--rattle-bin`.
+    pub explicit: Option<&'a Path>,
+    /// `$RATTLE_BIN`: the compiler itself.
+    pub rattle_bin: Option<&'a str>,
+    /// `$RATTLE_HOME`: a Rattle checkout, whose compiler is `build/rattle`.
+    pub rattle_home: Option<&'a str>,
+}
+
+/// Finds the compiler: `--rattle-bin`, then `RATTLE_BIN`, then `RATTLE_HOME` + `build/rattle`, then
+/// `[package].rattle` + `build/rattle`. Empty settings count as unset.
+pub fn find_rattle(
+    hints: Hints<'_>,
+    manifest: Option<&Manifest>,
     dir: &Path,
-) -> Result<PathBuf> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    if let Some(p) = env.filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(p));
-    }
-    match rattle_root(manifest, dir) {
-        Some(root) => Ok(root.join("build/rattle")),
+) -> Option<(PathBuf, Origin)> {
+    let set = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+    hints
+        .explicit
+        .map(|p| (p.to_path_buf(), Origin::Flag))
+        .or_else(|| set(hints.rattle_bin).map(|p| (p, Origin::RattleBin)))
+        .or_else(|| set(hints.rattle_home).map(|h| (h.join("build/rattle"), Origin::RattleHome)))
+        .or_else(|| {
+            manifest
+                .and_then(|m| rattle_root(m, dir))
+                .map(|root| (root.join("build/rattle"), Origin::Manifest))
+        })
+}
+
+/// [`find_rattle`], or an error that says how to point shed at the compiler.
+pub fn locate_rattle(hints: Hints<'_>, manifest: &Manifest, dir: &Path) -> Result<PathBuf> {
+    match find_rattle(hints, Some(manifest), dir) {
+        Some((path, _)) => Ok(path),
         None => bail!(
-            "cannot find the Rattle compiler: pass --rattle-bin, set RATTLE_BIN, or set [package].rattle to a path"
+            "cannot find the Rattle compiler: pass --rattle-bin, set RATTLE_BIN or RATTLE_HOME, or set [package].rattle to a path"
         ),
     }
 }

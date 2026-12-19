@@ -2,6 +2,8 @@
 
 pub mod bazel;
 pub mod commands;
+pub mod doctor;
+pub mod hygiene;
 pub mod lockfile;
 pub mod manifest;
 pub mod registry;
@@ -43,8 +45,10 @@ pub enum Command {
     },
     /// Build without proofs, with `rattle build --unproved`.
     Build(BuildArgs),
-    /// Validate the manifest, lockfile, layout and invariants, offline.
+    /// Validate the manifest, lockfile, layout, invariants and proof hygiene, offline.
     Check,
+    /// Check bazel, git, the Rattle compiler and the project, and say how to fix problems.
+    Doctor,
 }
 
 #[derive(Args, Debug)]
@@ -112,5 +116,6 @@ pub fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Dev { only } => commands::dev(&dir, only.as_deref()),
         Command::Build(a) => commands::build(&dir, &a),
         Command::Check => commands::check(&dir),
+        Command::Doctor => commands::doctor(&dir),
     }
 }

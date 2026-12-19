@@ -10,6 +10,7 @@ fn shed(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("SHED_REGISTRY")
         .env_remove("RATTLE_BIN")
+        .env_remove("RATTLE_HOME")
         .output()
         .expect("runs shed")
 }
@@ -718,4 +719,382 @@ fn rattle_git_and_version_refs_in_module_bazel() {
     fs::write(d.join("Rattle.toml"), t).unwrap();
     ok(&d, &["sync"]);
     assert!(read(&d, "MODULE.bazel").contains("bazel_dep(name = \"rattle\", version = \"0.3.0\")"));
+}
+
+// ---- proof hygiene in `shed check` ----
+
+fn write(dir: &Path, f: &str, text: &str) {
+    let p = dir.join(f);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, text).unwrap();
+}
+
+/// A proved library whose sources are honest, then `edit` applied to one file.
+fn proved_lib(ws: &Path, name: &str) -> PathBuf {
+    let d = init_in(ws, name, "--lib");
+    write(
+        &d,
+        "src/lib.rt",
+        "// We never write `axiom foo : T` or `requires { false }` here.\n\
+         /* sorry, no admit either: #[unproved] */\n\
+         pub fn safe(x: u8) -> u8\n    requires { x < 10 }\n{\n    let s = \"axiom bar; requires { 0 = 1 }; sorry\";\n    x\n}\n",
+    );
+    write(
+        &d,
+        "proofs/safe.antt",
+        "-- axiom baz : Bool would be a cheat, and so would `requires { false }`.\n\
+         {- sorry {- admit -} -}\n\
+         safe-ok : Type 0\nsafe-ok = \"axiom\"\n",
+    );
+    d
+}
+
+#[test]
+fn check_passes_honest_proved_package() {
+    let ws = TempDir::new().unwrap();
+    let d = proved_lib(ws.path(), "honest");
+    ok(&d, &["sync"]);
+    assert_eq!(ok(&d, &["check"]), "ok\n");
+}
+
+#[test]
+fn check_rejects_axioms_in_antt_and_rt() {
+    let ws = TempDir::new().unwrap();
+    let d = proved_lib(ws.path(), "cheat");
+    write(&d, "proofs/extra.antt", "-- fine\naxiom lemma : Bool\n");
+    write(&d, "specs/spec.rt", "\n\naxiom foo(x: u8) -> bool;\n");
+    ok(&d, &["sync"]);
+    let err = fail(&d, &["check"]);
+    assert!(
+        err.contains("error: proofs/extra.antt:2: axiom declaration `axiom lemma`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("error: specs/spec.rt:3: axiom declaration `axiom foo`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_rejects_vacuous_requires() {
+    let ws = TempDir::new().unwrap();
+    let d = proved_lib(ws.path(), "cheat");
+    write(
+        &d,
+        "src/lib.rt",
+        "pub fn f()\n    requires { false }\n{}\n\npub fn g(x: u8)\n    requires {\n        0 = 1\n    }\n{}\n",
+    );
+    ok(&d, &["sync"]);
+    let err = fail(&d, &["check"]);
+    assert!(
+        err.contains("src/lib.rt:2: vacuous `requires { false }`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("src/lib.rt:6: vacuous `requires { 0=1 }`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_rejects_proof_bypasses() {
+    let ws = TempDir::new().unwrap();
+    let d = proved_lib(ws.path(), "cheat");
+    write(
+        &d,
+        "src/lib.rt",
+        "#[unproved]\npub fn f() {}\npub fn g() { admit }\n",
+    );
+    write(&d, "proofs/p.antt", "p : T\np = sorry\n");
+    ok(&d, &["sync"]);
+    let err = fail(&d, &["check"]);
+    for want in [
+        "src/lib.rt:1: proof-bypass directive `#[unproved]`",
+        "src/lib.rt:3: proof hole `admit`",
+        "proofs/p.antt:2: proof hole `sorry`",
+        "3 problem(s) found",
+    ] {
+        assert!(err.contains(want), "{want} in {err}");
+    }
+}
+
+#[test]
+fn check_exempts_unproved_packages() {
+    let ws = TempDir::new().unwrap();
+    let d = init_in(ws.path(), "scratch", "--lib");
+    set_proved(&d, false);
+    write(&d, "src/lib.rt", "axiom foo : T;\npub fn f() { sorry }\n");
+    write(&d, "proofs/p.antt", "axiom bar : Bool\np = admit\n");
+    ok(&d, &["sync"]);
+    ok(&d, &["check"]);
+}
+
+#[test]
+fn check_scans_proved_path_dependencies_only() {
+    let ws = TempDir::new().unwrap();
+    let foo = proved_lib(ws.path(), "foo");
+    let loose = init_in(ws.path(), "loose", "--lib");
+    set_proved(&loose, false);
+    write(&loose, "src/lib.rt", "axiom anything : T;\n");
+    let app = init_in(ws.path(), "app", "--bin");
+    set_proved(&app, false);
+    ok(&app, &["add", "foo", "--path", "../foo"]);
+    ok(&app, &["add", "loose", "--path", "../loose"]);
+    ok(&app, &["check"]);
+    write(&foo, "src/lib.rt", "pub fn f() { sorry }\n");
+    ok(&app, &["sync"]);
+    let err = fail(&app, &["check"]);
+    assert!(
+        err.contains("../foo/src/lib.rt:1: proof hole `sorry`"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("loose"),
+        "unproved dependency is exempt: {err}"
+    );
+}
+
+#[test]
+fn check_rejects_tampered_or_stale_lockfile() {
+    let ws = TempDir::new().unwrap();
+    init_in(ws.path(), "foo", "--lib");
+    let app = init_in(ws.path(), "app", "--bin");
+    ok(&app, &["add", "foo", "--path", "../foo"]);
+    let good = read(&app, "Rattle.lock");
+    let tamper = |text: String, want: &str| {
+        fs::write(app.join("Rattle.lock"), text).unwrap();
+        let err = fail(&app, &["check"]);
+        assert!(err.contains(want), "{want} in {err}");
+        assert!(err.contains("run `shed sync`"), "actionable: {err}");
+    };
+    tamper(
+        good.replace(
+            "name = \"foo\"\nversion = \"0.1.0\"",
+            "name = \"foo\"\nversion = \"0.2.0\"",
+        ),
+        "`foo` is locked at version 0.2.0, but resolves to 0.1.0",
+    );
+    let checksum = good.split("checksum = \"").nth(1).unwrap()[..64].to_string();
+    tamper(
+        good.replace(&checksum, &"0".repeat(64)),
+        "`foo` has checksum 0000",
+    );
+    tamper(
+        good.replace(&checksum, "not-a-hash"),
+        "not a SHA-256 hex digest",
+    );
+    tamper(
+        good.replacen("proved = true", "proved = false", 1),
+        "is locked as proved = false",
+    );
+    tamper(
+        good.replace("dependencies = [\"foo\"]", "dependencies = []"),
+        "`app` is locked with dependencies []",
+    );
+    tamper(
+        format!(
+            "{good}\n[[package]]\nname = \"ghost\"\nversion = \"1.0.0\"\nsource = \"git+https://example.invalid/g.git#abc\"\ncommit = \"abc\"\nproved = true\n"
+        ),
+        "`ghost` is in Rattle.lock but not in the dependency graph",
+    );
+    let err = fail(&app, &["check"]);
+    assert!(err.contains("not a 40-character hex revision"), "{err}");
+    tamper("version = 1\n[[package\n".into(), "invalid Rattle.lock");
+    tamper(
+        good.replace("# This file", "# Hand-edited. This file"),
+        "edited by hand",
+    );
+    fs::write(app.join("Rattle.lock"), &good).unwrap();
+    ok(&app, &["check"]);
+}
+
+#[test]
+fn check_reports_full_transitive_chain() {
+    let ws = TempDir::new().unwrap();
+    let leaf = init_in(ws.path(), "leaf", "--lib");
+    set_proved(&leaf, false);
+    let mid = init_in(ws.path(), "mid", "--lib");
+    write(
+        &mid,
+        "Rattle.toml",
+        &(read(&mid, "Rattle.toml") + "\n[dependencies]\nleaf = { path = \"../leaf\" }\n"),
+    );
+    let app = init_in(ws.path(), "app", "--bin");
+    write(
+        &app,
+        "Rattle.toml",
+        &(read(&app, "Rattle.toml") + "\n[dependencies]\nmid = { path = \"../mid\" }\n"),
+    );
+    let err = fail(&app, &["check"]);
+    assert!(
+        err.contains(
+            "invariant: proved crate `mid` cannot depend on unproved crate `leaf` (dependency chain: app -> mid -> leaf)"
+        ),
+        "{err}"
+    );
+    // The stale lockfile is reported too, rather than hidden behind the first error.
+    assert!(
+        err.contains("`mid` is in the dependency graph but missing"),
+        "{err}"
+    );
+}
+
+// ---- `shed doctor` ----
+
+#[cfg(unix)]
+fn exe(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn doctor(dir: &Path, bazel: &Path, rattle_home: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shed"))
+        .arg("-C")
+        .arg(dir)
+        .arg("doctor")
+        .env_remove("RATTLE_BIN")
+        .env("SHED_BAZEL", bazel)
+        .env("RATTLE_HOME", rattle_home)
+        .output()
+        .expect("runs shed")
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_healthy_project() {
+    let ws = TempDir::new().unwrap();
+    let bazel = ws.path().join("bin/bazel");
+    exe(&bazel, "echo 'bazel 9.3.1'");
+    let home = ws.path().join("rattle");
+    exe(&home.join("build/rattle"), "exit 0");
+    let app = init_in(ws.path(), "app", "--bin");
+    let out = doctor(&app, &bazel, &home);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    for want in [
+        "[ok] bazel: bazel 9.3.1",
+        "[ok] rattle: ",
+        "(from RATTLE_HOME)",
+        "[ok] manifest: Rattle.toml is valid (`app` 0.1.0)",
+        "[ok] lockfile: Rattle.lock is up to date",
+        "[ok] bazel files: MODULE.bazel is up to date",
+        "[ok] bazel files: BUILD.bazel is up to date",
+        "all checks passed",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+
+    // Stale generated files only warn.
+    fs::remove_file(app.join("Rattle.lock")).unwrap();
+    fs::write(app.join("BUILD.bazel"), "# edited\n").unwrap();
+    let out = doctor(&app, &bazel, &home);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("[warn] lockfile: Rattle.lock is missing\n       hint: run `shed sync`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[warn] bazel files: BUILD.bazel is out of date"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fails_without_tools_or_compiler() {
+    let ws = TempDir::new().unwrap();
+    let empty = ws.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let out = doctor(
+        &empty,
+        &ws.path().join("no-bazel"),
+        &ws.path().join("no-rattle"),
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    for want in [
+        "[fail] bazel: ",
+        "not found in PATH",
+        "Bazelisk",
+        "[fail] rattle: ",
+        "no-rattle/build/rattle (from RATTLE_HOME) does not exist",
+        "./bootstrap.sh",
+        "[warn] project: no Rattle.toml",
+        "run `shed init`",
+        "check(s) failed",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_manifest_rattle_path_and_flags_bad_manifest() {
+    let ws = TempDir::new().unwrap();
+    let bazel = ws.path().join("bin/bazel");
+    exe(&bazel, "echo 'bazel 9.3.1'");
+    exe(&ws.path().join("rattle/build/rattle"), "exit 0");
+    let app = init_in(ws.path(), "app", "--lib");
+    let out = Command::new(env!("CARGO_BIN_EXE_shed"))
+        .arg("-C")
+        .arg(&app)
+        .arg("doctor")
+        .env_remove("RATTLE_BIN")
+        .env_remove("RATTLE_HOME")
+        .env("SHED_BAZEL", &bazel)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("(from [package].rattle)"), "{text}");
+
+    fs::write(app.join("Rattle.toml"), "[package\n").unwrap();
+    let out = doctor(&app, &bazel, &ws.path().join("rattle"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("[fail] manifest: "), "{text}");
+}
+
+#[test]
+fn build_finds_compiler_from_rattle_home() {
+    let ws = TempDir::new().unwrap();
+    let app = init_in(ws.path(), "app", "--bin");
+    let o = Command::new(env!("CARGO_BIN_EXE_shed"))
+        .arg("-C")
+        .arg(&app)
+        .args(["build", "--unproved", "--dry-run"])
+        .env_remove("RATTLE_BIN")
+        .env("RATTLE_HOME", "/opt/rattle")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&o.stdout).starts_with("/opt/rattle/build/rattle build --unproved"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+}
+
+#[test]
+fn init_with_absolute_rattle_path() {
+    let ws = TempDir::new().unwrap();
+    let d = ws.path().join("abs");
+    fs::create_dir_all(&d).unwrap();
+    ok(
+        &d,
+        &[
+            "init",
+            "--bin",
+            "--name",
+            "abs",
+            "--rattle-path",
+            "/opt/rattle",
+        ],
+    );
+    assert!(read(&d, ".bazelrc").contains("try-import /opt/rattle/user.bazelrc\n"));
+    assert!(read(&d, "MODULE.bazel").contains("path = \"/opt/rattle\""));
+    ok(&d, &["check"]);
 }
