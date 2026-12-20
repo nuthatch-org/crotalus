@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const REGISTRY_ENV: &str = "SHED_REGISTRY";
+pub const REGISTRY_ENV: &str = "CROTALUS_REGISTRY";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct IndexDep {
@@ -125,10 +125,10 @@ impl Registry {
 }
 
 fn fetch_git(url: &str) -> Result<PathBuf> {
-    let home = std::env::var_os("SHED_HOME")
+    let home = std::env::var_os("CROTALUS_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".shed")))
-        .context("set SHED_HOME or HOME to cache git registries")?;
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".crotalus")))
+        .context("set CROTALUS_HOME or HOME to cache git registries")?;
     let dir = home
         .join("registry")
         .join(hex::encode(&Sha256::digest(url.as_bytes())[..8]));

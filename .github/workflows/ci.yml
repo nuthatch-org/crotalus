@@ -26,3 +26,5 @@ jobs:
         run: cargo test
       - name: Check e2e script syntax
         run: bash -n scripts/e2e-prove.sh
+      - name: Demo script runs and shows the blocks
+        run: scripts/demo-blocks-bad-deps.sh | grep -c "(exit 1)"

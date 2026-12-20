@@ -1,4 +1,4 @@
-//! `shed doctor`: checks the tools and the project, and says how to fix what is wrong.
+//! `crotalus doctor`: checks the tools and the project, and says how to fix what is wrong.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ impl fmt::Display for Item {
 /// What the checks read from the environment, so tests can supply their own.
 #[derive(Debug, Clone, Default)]
 pub struct Environment {
-    /// The `bazel` program (`$SHED_BAZEL`, default `bazel`).
+    /// The `bazel` program (`$CROTALUS_BAZEL`, default `bazel`).
     pub bazel: String,
     /// The `git` program.
     pub git: String,
@@ -89,7 +89,7 @@ impl Environment {
     pub fn from_env() -> Environment {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Environment {
-            bazel: var("SHED_BAZEL").unwrap_or_else(|| "bazel".into()),
+            bazel: var("CROTALUS_BAZEL").unwrap_or_else(|| "bazel".into()),
             git: "git".into(),
             rattle_bin: var("RATTLE_BIN"),
             rattle_home: var("RATTLE_HOME"),
@@ -106,14 +106,14 @@ pub fn diagnose(dir: &Path, env: &Environment) -> Vec<Item> {
             &env.bazel,
             dir,
             Status::Fail,
-            "install Bazelisk (https://github.com/bazelbuild/bazelisk) as `bazel` on your PATH, or set SHED_BAZEL; `shed prove` and `shed dev` need it",
+            "install Bazelisk (https://github.com/bazelbuild/bazelisk) as `bazel` on your PATH, or set CROTALUS_BAZEL; `crotalus prove` and `crotalus dev` need it",
         ),
         tool(
             "git",
             &env.git,
             dir,
             Status::Warn,
-            "install git; shed needs it for git dependencies and git registries",
+            "install git; crotalus needs it for git dependencies and git registries",
         ),
         compiler(dir, env, manifest.as_ref().ok()),
     ];
@@ -212,7 +212,7 @@ fn project(dir: &Path, manifest: anyhow::Result<Manifest>) -> Vec<Item> {
     if !dir.join(MANIFEST).exists() {
         return vec![
             Item::warn("project", format!("no {MANIFEST} in {}", dir.display()))
-                .hint("run `shed init` to create a project here, or pass -C DIR"),
+                .hint("run `crotalus init` to create a project here, or pass -C DIR"),
         ];
     }
     let manifest = match manifest {
@@ -232,7 +232,7 @@ fn project(dir: &Path, manifest: anyhow::Result<Manifest>) -> Vec<Item> {
             manifest.package.name, manifest.package.version
         ),
     )];
-    let sync = "run `shed sync`";
+    let sync = "run `crotalus sync`";
     let lock = match Lock::load(dir) {
         Ok(lock) => lock,
         Err(e) => {
@@ -357,7 +357,7 @@ mod tests {
         assert!(rattle.hint.as_deref().unwrap().contains("RATTLE_HOME"));
         let project = find(&items, "project")[0];
         assert_eq!(project.status, Status::Warn);
-        assert!(project.hint.as_deref().unwrap().contains("shed init"));
+        assert!(project.hint.as_deref().unwrap().contains("crotalus init"));
     }
 
     #[cfg(unix)]
@@ -434,10 +434,10 @@ mod tests {
 
     #[test]
     fn item_display() {
-        let i = Item::warn("lockfile", "Rattle.lock is missing").hint("run `shed sync`");
+        let i = Item::warn("lockfile", "Rattle.lock is missing").hint("run `crotalus sync`");
         assert_eq!(
             i.to_string(),
-            "[warn] lockfile: Rattle.lock is missing\n       hint: run `shed sync`"
+            "[warn] lockfile: Rattle.lock is missing\n       hint: run `crotalus sync`"
         );
     }
 }

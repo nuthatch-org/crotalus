@@ -135,6 +135,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crotalus"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,21 +386,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
-]
-
-[[package]]
-name = "shed"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "hex",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "toml",
 ]
 
 [[package]]

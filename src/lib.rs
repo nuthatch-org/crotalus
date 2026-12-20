@@ -1,4 +1,4 @@
-//! shed: a Cargo-like package manager for the Rattle language.
+//! crotalus: a Cargo-like package manager for the Rattle language.
 
 pub mod bazel;
 pub mod commands;
@@ -7,6 +7,7 @@ pub mod hygiene;
 pub mod lockfile;
 pub mod manifest;
 pub mod registry;
+pub mod report;
 pub mod resolve;
 pub mod unproved;
 
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "shed",
+    name = "crotalus",
     version,
     about = "A community package manager for Rattle"
 )]
@@ -49,6 +50,12 @@ pub enum Command {
     Check,
     /// Check bazel, git, the Rattle compiler and the project, and say how to fix problems.
     Doctor,
+    /// Per-crate trust report: proved status, axioms, vacuous requires, bypasses, transitive verdict.
+    Report {
+        /// Print machine-readable JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -89,7 +96,7 @@ pub struct AddArgs {
 
 #[derive(Args, Debug)]
 pub struct BuildArgs {
-    /// Required: shed only builds without proofs; use `shed prove` for proved builds.
+    /// Required: crotalus only builds without proofs; use `crotalus prove` for proved builds.
     #[arg(long)]
     pub unproved: bool,
     #[arg(long, conflicts_with = "watch")]
@@ -117,5 +124,6 @@ pub fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Build(a) => commands::build(&dir, &a),
         Command::Check => commands::check(&dir),
         Command::Doctor => commands::doctor(&dir),
+        Command::Report { json } => report::run(&dir, json),
     }
 }

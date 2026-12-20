@@ -223,8 +223,9 @@ impl Manifest {
 
     pub fn load(dir: &Path) -> Result<Manifest> {
         let path = dir.join(MANIFEST);
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}; run `shed init` first", path.display()))?;
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!("cannot read {}; run `crotalus init` first", path.display())
+        })?;
         Self::parse(&text).with_context(|| path.display().to_string())
     }
 

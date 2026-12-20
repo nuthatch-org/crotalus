@@ -161,7 +161,7 @@ pub fn resolve(dir: &Path, manifest: &Manifest, lock: Option<&Lock>) -> Result<R
 }
 
 /// Resolves the project in `dir` without enforcing the proved-dependency invariant, so that
-/// `shed check` can report every violation along with its other findings.
+/// `crotalus check` can report every violation along with its other findings.
 pub fn resolve_graph(dir: &Path, manifest: &Manifest, lock: Option<&Lock>) -> Result<Resolved> {
     manifest.validate()?;
     let mut r = Resolver {

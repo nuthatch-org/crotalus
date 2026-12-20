@@ -1,7 +1,7 @@
-//! Proof hygiene: `shed check` rejects proved crates whose sources cheat.
+//! Proof hygiene: `crotalus check` rejects proved crates whose sources cheat.
 //!
 //! A crate with `proved = true` promises that every theorem in it is proved. Three things break
-//! that promise without the prover noticing, so `shed check` looks for them in the crate's `.antt`
+//! that promise without the prover noticing, so `crotalus check` looks for them in the crate's `.antt`
 //! and `.rt` files:
 //!
 //! 1. axiom declarations (`axiom name ...`), which assume a statement instead of proving it;
@@ -40,7 +40,7 @@ impl Lang {
     }
 
     /// Whether `c` can be part of an identifier (a word, in AnTT's terms).
-    fn is_word_char(self, c: char) -> bool {
+    pub(crate) fn is_word_char(self, c: char) -> bool {
         match self {
             // AnTT's lexer: anything but white space, `\` and its punctuation is part of a word.
             Lang::Antt => {
@@ -690,7 +690,7 @@ mod tests {
             "specs/s.rt",
             "notes.txt",
             "target/x.rt",
-            ".shed/deps/y/src/lib.rt",
+            ".crotalus/deps/y/src/lib.rt",
             "bazel-out/z.rt",
             "crates/inner/src/lib.rt",
         ] {

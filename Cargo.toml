@@ -1,10 +1,10 @@
 [package]
-name = "shed"
+name = "crotalus"
 version = "0.1.0"
 edition = "2024"
 description = "A Cargo-like community package manager for the Rattle language"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/nuthatch-org/shed"
+repository = "https://github.com/nuthatch-org/crotalus"
 readme = "README.md"
 
 [dependencies]

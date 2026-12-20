@@ -1,4 +1,4 @@
-//! The `shed` subcommands.
+//! The `crotalus` subcommands.
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
@@ -131,7 +131,7 @@ pub fn sync(dir: &Path) -> Result<i32> {
 }
 
 fn bazel_program() -> String {
-    std::env::var("SHED_BAZEL")
+    std::env::var("CROTALUS_BAZEL")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "bazel".into())
@@ -146,7 +146,7 @@ pub fn prove(dir: &Path) -> Result<i32> {
     let manifest = Manifest::load(dir)?;
     if !manifest.package.proved {
         bail!(
-            "`{}` has proved = false, so there is nothing to prove; use `shed build --unproved`",
+            "`{}` has proved = false, so there is nothing to prove; use `crotalus build --unproved`",
             manifest.package.name
         );
     }
@@ -176,7 +176,7 @@ pub fn dev(dir: &Path, only: Option<&str>) -> Result<i32> {
 
 pub fn build(dir: &Path, a: &BuildArgs) -> Result<i32> {
     if !a.unproved {
-        bail!("`shed build` needs --unproved; use `shed prove` for a proved build");
+        bail!("`crotalus build` needs --unproved; use `crotalus prove` for a proved build");
     }
     let manifest = Manifest::load(dir)?;
     let resolved = resolve_project(dir, &manifest)?;
@@ -200,14 +200,14 @@ pub fn build(dir: &Path, a: &BuildArgs) -> Result<i32> {
     }
     if !program.exists() {
         bail!(
-            "the Rattle compiler {} does not exist; build it with ./bootstrap.sh or pass --rattle-bin (`shed doctor` shows where shed looks)",
+            "the Rattle compiler {} does not exist; build it with ./bootstrap.sh or pass --rattle-bin (`crotalus doctor` shows where crotalus looks)",
             program.display()
         );
     }
     if let Some(parent) = opts
         .output
         .as_deref()
-        .unwrap_or(Path::new("target/shed/x"))
+        .unwrap_or(Path::new("target/crotalus/x"))
         .parent()
     {
         std::fs::create_dir_all(dir.join(parent)).ok();
@@ -233,7 +233,7 @@ pub fn check(dir: &Path) -> Result<i32> {
     Ok(1)
 }
 
-/// Everything `shed check` finds wrong with the project in `dir`, without the network.
+/// Everything `crotalus check` finds wrong with the project in `dir`, without the network.
 fn check_problems(dir: &Path) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
     let manifest = match Manifest::load(dir) {
@@ -282,12 +282,14 @@ fn check_problems(dir: &Path) -> Vec<String> {
 /// Resolves the graph, checks the invariant and the lockfile, and returns the graph if it resolved.
 fn check_graph(dir: &Path, m: &Manifest, problems: &mut Vec<String>) -> Option<Resolved> {
     let sync = format!(
-        "{LOCKFILE} is out of date or was edited by hand; run `shed sync` to regenerate it"
+        "{LOCKFILE} is out of date or was edited by hand; run `crotalus sync` to regenerate it"
     );
     let lock = match Lock::load(dir) {
         Ok(lock) => lock,
         Err(e) => {
-            problems.push(format!("lockfile: {e:#}; run `shed sync` to regenerate it"));
+            problems.push(format!(
+                "lockfile: {e:#}; run `crotalus sync` to regenerate it"
+            ));
             None
         }
     };
@@ -304,7 +306,9 @@ fn check_graph(dir: &Path, m: &Manifest, problems: &mut Vec<String>) -> Option<R
     }
     match &lock {
         None if dir.join(LOCKFILE).exists() => {}
-        None => problems.push(format!("lockfile: {LOCKFILE} is missing; run `shed sync`")),
+        None => problems.push(format!(
+            "lockfile: {LOCKFILE} is missing; run `crotalus sync`"
+        )),
         Some(lock) => {
             let issues = lock.problems(&resolved);
             let on_disk = std::fs::read_to_string(dir.join(LOCKFILE)).unwrap_or_default();

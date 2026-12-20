@@ -67,7 +67,7 @@ pub fn find_rattle(
         })
 }
 
-/// [`find_rattle`], or an error that says how to point shed at the compiler.
+/// [`find_rattle`], or an error that says how to point crotalus at the compiler.
 pub fn locate_rattle(hints: Hints<'_>, manifest: &Manifest, dir: &Path) -> Result<PathBuf> {
     match find_rattle(hints, Some(manifest), dir) {
         Some((path, _)) => Ok(path),
@@ -96,7 +96,7 @@ pub fn arguments(
     let output = opts
         .output
         .clone()
-        .unwrap_or_else(|| PathBuf::from("target/shed").join(name));
+        .unwrap_or_else(|| PathBuf::from("target/crotalus").join(name));
     let mut a: Vec<String> = vec!["build".into(), "--unproved".into()];
     if opts.incremental {
         a.push("--incremental".into());
@@ -124,10 +124,10 @@ pub fn arguments(
         let src = match &p.source {
             Source::Path { rel } => dir.join(rel).join("src/lib.rt"),
             _ => {
-                let vendored = dir.join(".shed/deps").join(&p.name);
+                let vendored = dir.join(".crotalus/deps").join(&p.name);
                 if !vendored.join("src/lib.rt").exists() {
                     bail!(
-                        "`{}` is a git or registry dependency: check it out at {} first (shed v0.1 does not fetch sources)",
+                        "`{}` is a git or registry dependency: check it out at {} first (crotalus v0.1 does not fetch sources)",
                         p.name,
                         vendored.display()
                     );
